@@ -1,347 +1,154 @@
-# Alternative 3D Studio - SaaS Platform Documentation
+# Alternative 3D Studio — Project Guide
 
 ## Overview
-This is a production-ready SaaS platform for Alternative 3D Studio built with Next.js 14, featuring subscriptions, user management, referral system, PayPal payments, and credits system.
+On-demand fabrication marketplace for the Dominican Republic (alt3dstudio.com). Customers upload a
+file (3D model, plan, reference images), get a quote, pay, and a verified maker/designer fabricates
+it; the platform handles assignment, quality control, delivery and payouts. Also includes
+subscriptions/credits, referrals, a seller (sales-rep) program, a Shopify-backed store, courses and
+events, and a mobile app API.
+
+The UI and most user-facing strings are in **Spanish**; commit messages are also in Spanish
+(`feat: ...`, `fix: ...`).
 
 ## Tech Stack
-- **Framework**: Next.js 14 (App Router)
-- **Language**: TypeScript
-- **Styling**: Tailwind CSS
-- **Database**: PostgreSQL with Prisma ORM
-- **Auth**: NextAuth.js v4
-- **Payments**: PayPal (Checkout, Subscriptions) + Stripe
+- **Framework**: Next.js 14 (App Router), TypeScript, `output: 'standalone'`
+- **Styling/UI**: Tailwind CSS, Framer Motion, Lucide icons, next-themes, Recharts, three.js / react-three-fiber (model preview)
+- **Database**: Prisma 5 with **SQLite** (`prisma/schema.prisma`, `provider = "sqlite"`)
+- **Auth**: NextAuth v4, credentials provider, JWT sessions (30 days) + Bearer JWT for the mobile app
+- **Payments**: bank transfer with proof upload (main flow), credits, PayPal, Stripe (legacy subscriptions)
+- **Email**: Resend (`lib/email.ts`)
+- **Other integrations**: Shopify Storefront API (store), Chatwoot (support chat at chat.alt3dstudio.com), OctoPrint (printer cameras/status)
 - **Validation**: Zod + React Hook Form
-- **UI**: Framer Motion, Lucide Icons, next-themes
 
 ## Project Structure
 ```
-/app                    # Next.js App Router pages
-  /(auth)/             # Auth routes (login, register)
-  /dashboard           # Protected user dashboard
-  /admin              # Admin panel
-  /api/               # API routes
-    /auth/            # NextAuth API routes
-    /stripe/          # Stripe checkout & webhooks
-    /paypal/          # PayPal capture
-    /users/           # User management API
-    /subscriptions/    # Subscription management
-      /manage/        # Pause/Restore subscriptions
-    /credits/         # Credits checkout & capture
-    /print-jobs/      # Print jobs management
-      /all/           # All print jobs (admin)
-      /[id]/          # Single job operations
-    /contact/          # Contact form API
-    /stats/           # Admin statistics
-/components/           # React components
-/lib/                  # Utilities and integrations
-  prisma.ts           # Prisma client singleton
-  stripe.ts           # Stripe configuration
-  paypal.ts           # PayPal integration
-  auth.ts             # NextAuth configuration
-  validations.ts      # Zod schemas
-  utils.ts            # Utility functions
-/services/             # Business logic layer
-  user.service.ts     # User operations
-  subscription.service.ts  # Subscription operations
-  referral.service.ts # Referral operations
-/prisma/               # Database schema and migrations
+app/                      # App Router pages + API routes
+  page.tsx                # Landing: STL drop zone + instant quote
+  login, register, forgot-password, reset-password, verify-email, complete-profile
+  dashboard/              # Customer dashboard (jobs, credits, plan, referrals, chat)
+  admin/                  # Admin panel (tabs: jobs, approvals, sellers, users, subscriptions,
+                          #   messages, events, courses, metrics, QC, pricing, files)
+  worker/                 # Maker/designer dashboard; worker/register for sign-up
+  seller/                 # Sales-rep dashboard (referred clients, commissions)
+  store/                  # Shopify headless store (collections, product pages)
+  cursos/, eventos/, herramientas/, legal/, profile/, passport/[id]/
+  api/                    # ~90 route handlers (see below)
+components/               # Client components (dashboards, modals, forms, store/, ui/)
+lib/                      # Integrations and domain logic
+  auth.ts                 # NextAuth options (JWT carries role, emailVerified, profileComplete)
+  api-auth.ts             # getApiSession(): cookie session OR `Authorization: Bearer <jwt>`
+  prisma.ts               # Prisma client singleton
+  pricing.ts              # calculateQuote() + default PricingConfig / credit packages
+  stl-parser.ts           # STL volume + bounding box
+  queue.ts                # Auto-assignment of jobs to makers/designers
+  qms-constants.ts        # Quality-control stages and flow
+  print-constants.ts      # Service types, job/price statuses, materials, colors, roles, provinces
+  credits.ts              # Credit packages and RD$ per-credit split
+  seller-commissions.ts   # Seller commission rules
+  notifications.ts        # In-app notifications
+  email.ts                # Transactional emails (Resend)
+  paypal.ts, stripe.ts, stripe-handlers.ts, shopify.ts
+  rate-limit.ts, validations.ts, utils.ts
+services/                 # user, subscription, referral, address, chat services
+prisma/                   # schema.prisma, seed.ts
+middleware.ts             # Login rate limit + protected-route guard
 ```
 
-## Database Models
+## Roles
+Stored as a string in `User.role`:
+- `USER` — customer
+- `WORKER` — maker (3D printing, resin, laser); self-registers, needs admin approval (`workerApproved`)
+- `DESIGNER` — handles `design` jobs; role assigned by an admin
+- `SELLER` — sales rep earning commissions on referred clients
+- `ADMIN` — full access
 
-### User
-- `id`: Unique identifier (cuid)
-- `email`: Unique email address
-- `password`: Hashed password (bcrypt)
-- `name`: User display name
-- `role`: USER | ADMIN
-- `referralCode`: Unique referral code per user
-- `referredBy`: Referral code of referrer
-- `discountBalance`: Accumulated referral rewards
-- `stripeCustomerId`: Stripe customer ID
-- `credits`: User's printing credits balance
+## Core Flow: Print Jobs
+1. Customer uploads a file (`POST /api/upload`, max 100 MB, stored in `public/uploads/`) and creates a job (`POST /api/print-jobs`).
+2. For STL files the model is analyzed (quote modal → `/api/quote`; "My models" → `/api/analyze-stl`) and `calculateQuote()` prices it from volume, material, infill and quality using `PricingConfig`.
+3. Admin can quote or re-quote (`priceStatus`: `unpaid → quoted → accepted|appealed → validated → payment_uploaded → confirmed`). The customer accepts or appeals (`price-decision`).
+4. Customer pays by bank transfer (uploads proof, `payment-proof`) or with credits (`pay-with-credits`); admin confirms.
+5. `lib/queue.ts` assigns the job to an approved worker with a matching machine (or a designer for `design`), with a 10-minute timeout before reassignment.
+6. Worker accepts/starts/completes (`/api/workers/jobs/[id]/...`), can leave model feedback; customer can request corrections or resubmit.
+7. Quality control (QMS): `file_validation → print_setup → in_production → post_processing → quality_check → ready → delivered` (`redo` loops back). Photos, checklists and a `ProductionLog` are recorded.
+8. Delivery: pickup or delivery to a saved address, with a tracking link; customer confirms delivery and rates the job.
+9. Admin marks maker/designer payouts (`maker-paid`, `designer-paid`); seller commissions are computed.
 
-### Subscription
-- `userId`: Foreign key to User
-- `stripeSubscriptionId`: Stripe subscription ID
-- `stripePriceId`: Stripe Price ID
-- `plan`: BASIC | PRO | PREMIUM
-- `status`: active | past_due | canceled | incomplete | trialing | unpaid
-- `currentPeriodStart`: Subscription start date
-- `currentPeriodEnd`: Subscription renewal date
-- `cancelAtPeriodEnd`: Boolean to mark scheduled cancellation
-- `paypalOrderId`: PayPal order ID (for PayPal payments)
+**Job statuses** (`PrintJob.status`): `pending, assigned, accepted, printing, completed, ready_to_ship, shipped, delivered, cancelled, needs_revision, correction_requested`.
 
-### Referral
-- `referrerId`: User who referred
-- `referredUserId`: New user referred
-- `reward`: 10% of plan price
-- `used`: Whether reward was credited
+**Service types** (`PrintJob.serviceType`): `print_3d, resin, laser, plans` (blueprint/banner printing, color or B/W by sheet size), `design, armado_maqueta, planimetria, asesoria`. Allowed file types per service are in `SERVICE_TYPES` (`lib/print-constants.ts`).
 
-### CreditPurchase
-- `id`: Unique identifier
-- `userId`: Foreign key to User
-- `credits`: Number of credits purchased
-- `amount`: Purchase amount in USD
-- `paymentId`: PayPal payment ID
-- `status`: PENDING | COMPLETED | FAILED
+## Money
+- Prices are primarily in **RD$ (DOP)**.
+- **Credits**: 1 credit = RD$15 (RD$10 to the maker, RD$5 to the platform). Packages come from `PricingConfig.creditPackages`, falling back to `DEFAULT_CREDIT_PACKAGES`.
+- **Plans** (`lib/stripe.ts` `PLANS`): BASIC RD$2,000 / 300 credits, PRO RD$5,000 / 900 credits (highlighted), PREMIUM RD$8,000 / 1,800 credits. Subscriptions and credit purchases can also be paid by bank transfer with admin confirmation.
+- **Pricing config** (`PricingConfig`, single row id=1, editable in admin): material density/price per gram/margin, machine rate per hour, platform margin (default 30%), maker split (default 70%), plan sheet prices, credit packages.
+- **Referrals**: each user has an 8-char `referralCode`; rewards go to `discountBalance`.
+- **Seller commissions**: 10% on a referred client's first service, 3% recurring, plus a bonus every 5 referred clients.
 
-### PrintJob
-- `id`: Unique identifier
-- `userId`: Foreign key to User
-- `fileName`: Name of the 3D file
-- `fileUrl`: URL to the file (Google Drive, Dropbox, etc.)
-- `fileSize`: Optional file size in MB
-- `creditsCost`: Credits to be deducted (assigned by admin)
-- `status`: pending | approved | printing | completed | rejected
-- `notes`: Optional notes from the user
+## Database Models (prisma/schema.prisma)
+`User, UserAddress, ChatMessage, WorkerProfile, PrinterMachine, Account, Session, VerificationToken,
+Subscription, Referral, Contact, CreditPurchase, PrintJob, QualityInspection, QualityPhoto,
+ProductionLog, Event, Course, CourseLesson, PricingConfig, Notification, SellerCommission`
 
-## Plans Configuration
+SQLite has no enums or JSON columns: statuses and roles are plain strings, and lists/objects are
+stored as JSON strings (e.g. `PrinterMachine.supportedColors`, `PrintJob.deliveryAddress`,
+`PricingConfig.*`). Parse/stringify explicitly.
 
-| Plan    | Price (USD) | Price (DOP) | Credits | Highlighted |
-|---------|-------------|-------------|---------|-------------|
-| BASIC   | $33.40      | RD$2,000    | 300     | No          |
-| PRO     | $83.51      | RD$5,000    | 900     | Yes         |
-| PREMIUM | $133.61     | RD$8,000    | 1800    | No          |
+## Auth & Access Control
+- New accounts start with `emailVerified = false` and login is refused until verified. The register route does not send the email itself: the verification email goes out via `/api/auth/resend-verification`, triggered from the login form and `/verify-email`.
+- Non-admin users must complete their profile (phone, cédula, birth date, at least one address) — `middleware.ts` redirects to `/complete-profile`.
+- `middleware.ts` protects `/dashboard, /admin, /settings, /profile, /complete-profile, /worker` and rate-limits the credentials login (10 per 15 min per IP).
+- API routes check the role themselves. Use `getApiSession(req)` from `lib/api-auth.ts` in routes the mobile app calls; `POST /api/auth/mobile-token` issues the Bearer JWT.
 
-## Authentication Flow
-1. User registers with email/password
-2. Password hashed with bcrypt (12 rounds)
-3. Unique referral code generated for user (8 chars, alphanumeric)
-4. Session created via NextAuth JWT strategy
-5. Protected routes via Next.js Middleware
-
-## Security Measures
-- Password hashing with bcrypt (12 rounds)
-- Zod validation on all inputs
-- CSRF protection via NextAuth
-- Rate limiting on API routes
-- Webhook signature verification
-- Environment variables for secrets
-- SQL injection prevention via Prisma
-
-## Payment Integration (PayPal)
-
-### Checkout Flow (Homepage)
-1. User clicks "Suscribirme" on pricing section
-2. If not authenticated → redirect to login, then back to pricing
-3. `POST /api/stripe/checkout` creates PayPal order
-4. User completes payment on PayPal
-5. `GET /api/paypal/capture` captures the order
-6. Subscription and credits created/updated in database
-
-### Credit Purchase Flow
-1. User selects credit package on dashboard
-2. `POST /api/credits/checkout` creates PayPal order
-3. User completes payment on PayPal
-4. `GET /api/credits/capture` captures and credits account
-
-## Print Jobs System
-
-### User Flow
-1. User uploads a 3D model via drag & drop or file picker
-2. Admin reviews the job in the print queue
-3. Admin assigns credits cost to the job
-4. Admin changes status (pending → approved → printing → completed)
-5. Credits are deducted from user's balance
-
-### Supported File Types
-- STL, OBJ, 3MF, GCODE, STEP, STP, FBX, DAE, BLEND
-- Maximum file size: 100MB
-
-### Admin Print Queue
-- View all pending print jobs
-- Download uploaded files
-- Assign credits to jobs
-- Assign credits cost to each job
-- Change job status
-- Delete jobs
-- See user's available credits
-
-## API Routes
-
-#### POST /api/stripe/checkout
-- **Purpose**: Creates PayPal checkout order for subscription
-- **Auth**: Required
-- **Body**: `{ planId: "BASIC" | "PRO" | "PREMIUM" }`
-- **Response**: `{ url: paypalApprovalUrl, orderId: string }`
-
-#### GET /api/paypal/capture
-- **Purpose**: Captures PayPal payment and creates subscription
-- **Query**: `?token=...&PayerID=...`
-- **Actions**: Creates subscription, credits account, handles referral
-
-#### POST /api/credits/checkout
-- **Purpose**: Creates PayPal order for credit purchase
-- **Auth**: Required
-- **Body**: `{ packageId: string, useDiscount?: boolean }`
-- **Response**: `{ url: paypalApprovalUrl, orderId: string }`
-
-#### GET /api/credits/capture
-- **Purpose**: Captures credit purchase payment
-- **Query**: `?token=...&PayerID=...`
-- **Actions**: Updates purchase status, adds credits to user
-
-#### PATCH /api/subscriptions/manage
-- **Purpose**: Pause or restore subscriptions (Admin)
-- **Auth**: Admin required
-- **Body**: `{ userId: string, action: "pause" | "restore" }`
-
-#### DELETE /api/subscriptions
-- **Purpose**: Cancel subscription (Admin)
-- **Auth**: Admin required
-- **Query**: `?userId=...`
-
-#### POST /api/upload
-- **Purpose**: Upload 3D model file
-- **Auth**: Required
-- **Body**: FormData with file field
-- **Response**: `{ fileName: string, fileUrl: string, fileSize: number }`
-
-#### GET /api/print-jobs
-- **Purpose**: Get user's print jobs
-- **Auth**: Required
-- **Response**: Array of PrintJob objects
-
-#### POST /api/print-jobs
-- **Purpose**: Create new print job
-- **Auth**: Required
-- **Body**: `{ fileName: string, fileUrl: string, notes?: string }`
-- **Response**: Created PrintJob object
-
-#### GET /api/print-jobs/all
-- **Purpose**: Get all print jobs (Admin)
-- **Auth**: Admin required
-- **Response**: Array of PrintJob with user info
-
-#### PATCH /api/print-jobs/[id]
-- **Purpose**: Update print job credits or status (Admin)
-- **Auth**: Admin required
-- **Body**: `{ creditsCost?: number, status?: string, notes?: string }`
-
-#### DELETE /api/print-jobs/[id]
-- **Purpose**: Delete print job (Admin)
-- **Auth**: Admin required
-
-## Referral System
-
-### How It Works
-1. Each user gets unique 8-character referral code
-2. New user registers with referral code
-3. Referral relationship stored in DB
-4. When referred user pays, 10% credited to referrer
-5. Discount balance can be applied to credit purchases
-
-### Applying Discounts
-- Discount balance accumulated in user's `discountBalance`
-- Applied during credit purchase checkout
-- Trackable in user dashboard
-
-## Subscription Management
-
-### User Dashboard
-- View current subscription status
-- View credits balance
-- View referral code with copy button
-- View discount balance
-- Cancel subscription (sets cancelAtPeriodEnd)
-- Purchase additional credits
-- Upload 3D models for printing
-- View uploaded models with status
-
-### Admin Panel
-- **Stats Cards**: Total users, active subscriptions, MRR, referrals
-- **Plan Distribution**: Count and revenue by plan
-- **Upcoming Charges**: Shows next billing dates for active subscriptions
-- **User Management**: View all users, change roles, see subscription status
-- **Subscription Actions**:
-  - Pause subscription (sets status to past_due)
-  - Restore subscription (sets status to active)
-  - Cancel subscription (sets cancelAtPeriodEnd)
-- **Print Queue**: Manage all print jobs
-  - View job details (file, customer, credits)
-  - Edit credits cost
-  - Change job status
-  - Delete jobs
+## API Routes (app/api)
+Grouped by area; see each `route.ts` for methods and auth.
+- **auth**: `[...nextauth]`, `register`, `verify-email`, `resend-verification`, `forgot-password`, `reset-password`, `mobile-token`
+- **user**: `user`, `user/profile`, `user/addresses[/id]`, `notifications`, `payment-history`, `referrals`, `chat`
+- **print jobs**: `upload`, `analyze-stl`, `quote`, `print-jobs`, `print-jobs/all` (admin), `print-jobs/[id]` and its actions: `price-decision`, `payment-proof`, `pay-with-credits`, `request-correction`, `resubmit`, `tracking`, `confirm-delivery`, `rate`, `maker-paid`, `designer-paid`, `designer-earnings`
+- **workers**: `register`, `contract`, `profile`, `machines[/id]`, `jobs`, `jobs/[id]/{accept,start,complete,feedback}`, `earnings`, `all` (admin)
+- **queue / QMS**: `queue/process` (admin), `qms/jobs[/id]`, `qms/jobs/[id]/{advance,checklist,photos}`, `qms/analytics`
+- **payments**: `credits/{packages,checkout,capture,purchases}`, `credits/[id]/{payment-proof,confirm}`, `subscriptions`, `subscriptions/manage`, `subscriptions/[id]/{payment-proof,confirm}`, `paypal/capture`, `stripe/{checkout,webhook,cancel-subscription}`, `pricing/plans`
+- **admin**: `admin/{metrics,pricing,files,chat,sellers,sellers/commissions,workers/pending,workers/[id]}`, `users[/id]`, `stats`
+- **content & misc**: `courses[/id]`, `events[/id]`, `store/cart` (Shopify), `seller/dashboard`, `contact`, `platform-stats`, `chatwoot/hmac`, `octoprint/[jobId]`, `download/[...filePath]`, `print-file/[fileName]`
 
 ## Environment Variables
+Local development only needs the first block; the rest enable optional integrations.
 ```env
-# Database
-DATABASE_URL=postgresql://...
+DATABASE_URL="file:./dev.db"            # SQLite, relative to prisma/
+NEXTAUTH_URL="http://localhost:3000"
+NEXTAUTH_SECRET="..."
+NEXT_PUBLIC_APP_URL="http://localhost:3000"
+NEXT_PUBLIC_WHATSAPP_NUMBER="18099998469"
+ADMIN_EMAIL="admin@alternative3d.com"   # used by the seed
 
-# NextAuth
-NEXTAUTH_URL=http://localhost:3000
-NEXTAUTH_SECRET=...
-
-# Stripe (legacy)
-STRIPE_SECRET_KEY=sk_test_...
-STRIPE_PUBLISHABLE_KEY=pk_test_...
-STRIPE_WEBHOOK_SECRET=whsec_...
-STRIPE_PRICE_BASIC=price_...
-STRIPE_PRICE_PRO=price_...
-STRIPE_PRICE_PREMIUM=price_...
-
-# PayPal
-PAYPAL_CLIENT_ID=...
-PAYPAL_CLIENT_SECRET=...
-PAYPAL_MODE=sandbox|sandbox
-
-# App
-NEXT_PUBLIC_APP_URL=http://localhost:3000
-NEXT_PUBLIC_WHATSAPP_NUMBER=18099998469
+RESEND_API_KEY=  RESEND_FROM_EMAIL=
+PAYPAL_CLIENT_ID=  PAYPAL_CLIENT_SECRET=  PAYPAL_MODE=sandbox|live
+STRIPE_SECRET_KEY=  STRIPE_WEBHOOK_SECRET=  STRIPE_PRICE_BASIC=  STRIPE_PRICE_PRO=  STRIPE_PRICE_PREMIUM=
+SHOPIFY_STORE_DOMAIN=  SHOPIFY_STOREFRONT_ACCESS_TOKEN=
+CHATWOOT_HMAC_TOKEN=
 ```
+`.env`, `.env.production`, `prisma/*.db` and `public/uploads/` are gitignored.
 
-## Setup Commands
+## Local Development
 ```bash
-npm install
+npm ci
 npx prisma generate
-npx prisma db push
-npm run dev
+npx prisma db push      # creates prisma/dev.db
+npm run db:seed         # admin user (see prisma/seed.ts) + PricingConfig row
+npm run dev             # http://localhost:3000
 ```
-
-## Admin Features
-- View all users with subscription status
-- View all subscriptions
-- View referral relationships
-- View upcoming charges
-- Pause subscriptions (admin)
-- Restore subscriptions (admin)
-- Cancel subscriptions (admin)
-- Change user roles (USER/ADMIN)
-- See MRR and plan distribution
-- **Print Queue Management**
-  - View all print jobs
-  - Assign credits to jobs
-  - Change job status
-  - Delete jobs
-
-## User Dashboard Features
-- View credits balance
-- View subscription details
-- Copy referral code button
-- Apply discount to purchases
-- Purchase additional credits
-- Cancel subscription
-- **My Models (Print Jobs)**
-  - Upload 3D models (via URL)
-  - View job status
-  - See assigned credits cost
-
-## UI Features
-- Dark/Light mode toggle (in navbar)
-- Glassmorphism design
-- Smooth animations (Framer Motion)
-- Fully responsive
-- WhatsApp floating button
-- Contact form
-- Pricing cards with PayPal integration
-- Upload models for printing
-
-## Testing
-Run tests with: `npm test`
+- The Content-Security-Policy in `next.config.js` allows `unsafe-eval` only when `NODE_ENV=development` (needed by Fast Refresh).
+- Without Resend/PayPal/Stripe/Shopify keys those features fail, but the rest of the app works.
+- There is no test suite at the moment (`npm test` runs vitest but no tests exist).
 
 ## Deployment
-Optimized for Vercel deployment:
-- Environment variables configured
-- Prisma migrations ready
-- Next.js optimized build
+`deploy.sh` packs `git archive HEAD`, copies it to the VPS (`/opt/alt3d`), restores `.env.production`,
+and runs `docker compose build && up -d`, then `prisma db push`. The Docker image (`Dockerfile`,
+Node 20 Alpine) runs the standalone build behind Traefik (TLS via Let's Encrypt) for
+alt3dstudio.com. The SQLite database (`/data`) and `public/uploads` live in Docker volumes.
+Only committed code is deployed.
+
+## Conventions
+- Spanish UI text and commit messages; code identifiers in English.
+- Schema changes are applied with `prisma db push` (no migrations folder).
+- Shared constants (statuses, labels, service types, materials) live in `lib/print-constants.ts` and `lib/qms-constants.ts`; reuse them instead of hard-coding strings.
