@@ -24,7 +24,8 @@ const securityHeaders = [
     key: 'Content-Security-Policy',
     value: [
       "default-src 'self'",
-      "script-src 'self' 'unsafe-inline' https://chat.alt3dstudio.com",
+      // Dev only: Next.js Fast Refresh needs eval; production keeps it blocked
+      `script-src 'self' 'unsafe-inline'${process.env.NODE_ENV === 'development' ? " 'unsafe-eval'" : ''} https://chat.alt3dstudio.com`,
       "style-src 'self' 'unsafe-inline' https://chat.alt3dstudio.com",
       "img-src 'self' data: blob: https://images.unsplash.com https://lh3.googleusercontent.com https://cdn.shopify.com https://chat.alt3dstudio.com",
       "font-src 'self' data: https://chat.alt3dstudio.com",
