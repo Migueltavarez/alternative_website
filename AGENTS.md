@@ -35,6 +35,9 @@ app/                      # App Router pages + API routes
   api/                    # ~90 route handlers (see below)
 components/               # Client components (dashboards, modals, forms, store/, ui/)
 lib/                      # Integrations and domain logic
+  api/handler.ts          # apiHandler(): auth (cookie or Bearer), roles, Zod body, error → JSON
+  api/errors.ts           # HttpError + badRequest/forbidden/notFound/conflict helpers
+  print-jobs/             # Print-job domain: status constants, state rules, Zod schemas, actions
   auth.ts                 # NextAuth options (JWT carries role, emailVerified, profileComplete)
   api-auth.ts             # getApiSession(): cookie session OR `Authorization: Bearer <jwt>`
   prisma.ts               # Prisma client singleton
@@ -73,7 +76,14 @@ Stored as a string in `User.role`:
 8. Delivery: pickup or delivery to a saved address, with a tracking link; customer confirms delivery and rates the job.
 9. Admin marks maker/designer payouts (`maker-paid`, `designer-paid`); seller commissions are computed.
 
-**Job statuses** (`PrintJob.status`): `pending, assigned, accepted, printing, completed, ready_to_ship, shipped, delivered, cancelled, needs_revision, correction_requested`.
+**Job statuses** (`PrintJob.status`, constants in `lib/print-jobs/status.ts`): `pending, pending_assignment, in_progress, assigned, accepted, printing, completed, ready_to_ship, shipped, delivered, cancelled, needs_revision, correction_requested`.
+
+**Where the rules live**: `lib/print-jobs/rules.ts` (`ACTION_RULES`) says which status/priceStatus each
+action requires; `lib/print-jobs/service.ts` performs each action in a transaction with a
+conditional update (so concurrent requests can't apply it twice → 409), debits credits atomically
+(never below zero), and sends notifications/emails after commit. The print-job and worker-job
+routes are thin wrappers around it. QMS (`/api/qms/*`) and the queue (`lib/queue.ts`) still update
+jobs directly.
 
 **Service types** (`PrintJob.serviceType`): `print_3d, resin, laser, plans` (blueprint/banner printing, color or B/W by sheet size), `design, armado_maqueta, planimetria, asesoria`. Allowed file types per service are in `SERVICE_TYPES` (`lib/print-constants.ts`).
 
@@ -98,7 +108,7 @@ stored as JSON strings (e.g. `PrinterMachine.supportedColors`, `PrintJob.deliver
 - New accounts start with `emailVerified = false` and login is refused until verified. The register route does not send the email itself: the verification email goes out via `/api/auth/resend-verification`, triggered from the login form and `/verify-email`.
 - Non-admin users must complete their profile (phone, cédula, birth date, at least one address) — `middleware.ts` redirects to `/complete-profile`.
 - `middleware.ts` protects `/dashboard, /admin, /settings, /profile, /complete-profile, /worker` and rate-limits the credentials login (10 per 15 min per IP).
-- API routes check the role themselves. Use `getApiSession(req)` from `lib/api-auth.ts` in routes the mobile app calls; `POST /api/auth/mobile-token` issues the Bearer JWT.
+- New/edited API routes should use `apiHandler({ roles, body }, handler)` from `lib/api/handler.ts`: it accepts both the web cookie and the mobile `Authorization: Bearer <jwt>` (issued by `POST /api/auth/mobile-token`), checks roles, validates the body with Zod, and maps `HttpError` to JSON. Many older routes still check `getServerSession` by hand (web only) — migrate them when touched.
 
 ## API Routes (app/api)
 Grouped by area; see each `route.ts` for methods and auth.
@@ -139,7 +149,7 @@ npm run dev             # http://localhost:3000
 ```
 - The Content-Security-Policy in `next.config.js` allows `unsafe-eval` only when `NODE_ENV=development` (needed by Fast Refresh).
 - Without Resend/PayPal/Stripe/Shopify keys those features fail, but the rest of the app works.
-- There is no test suite at the moment (`npm test` runs vitest but no tests exist).
+- Tests: `npx vitest run` (`tests/`). DB tests use a throwaway `prisma/test.db` recreated on each run (`tests/setup/global-db.ts`). Add tests for any money or status logic you change.
 
 ## Deployment
 `deploy.sh` packs `git archive HEAD`, copies it to the VPS (`/opt/alt3d`), restores `.env.production`,
@@ -151,4 +161,5 @@ Only committed code is deployed.
 ## Conventions
 - Spanish UI text and commit messages; code identifiers in English.
 - Schema changes are applied with `prisma db push` (no migrations folder).
-- Shared constants (statuses, labels, service types, materials) live in `lib/print-constants.ts` and `lib/qms-constants.ts`; reuse them instead of hard-coding strings.
+- Shared constants (statuses, labels, service types, materials) live in `lib/print-jobs/status.ts`, `lib/print-constants.ts` and `lib/qms-constants.ts`; reuse them instead of hard-coding strings.
+- Client components must import status constants from `@/lib/print-jobs/status`, not `@/lib/print-jobs` (the index also exports server code that uses Prisma).

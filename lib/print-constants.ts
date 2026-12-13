@@ -131,6 +131,8 @@ export const DELIVERY_TIMES = [
 
 export const JOB_STATUS_LABELS: Record<string, { label: string; color: string }> = {
   pending:              { label: 'En Cola',               color: 'bg-yellow-500/20 text-yellow-400 border-yellow-500/30' },
+  pending_assignment:   { label: 'Pendiente de asignar',  color: 'bg-amber-500/20 text-amber-400 border-amber-500/30' },
+  in_progress:          { label: 'En proceso',            color: 'bg-blue-500/20 text-blue-400 border-blue-500/30' },
   assigned:             { label: 'Asignado',              color: 'bg-blue-500/20 text-blue-400 border-blue-500/30' },
   accepted:             { label: 'Aceptado',              color: 'bg-cyan-500/20 text-cyan-400 border-cyan-500/30' },
   printing:             { label: 'Imprimiendo',           color: 'bg-purple-500/20 text-purple-400 border-purple-500/30' },
